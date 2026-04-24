@@ -236,4 +236,13 @@
     [self.audioEngine stop];
 }
 
+- (void)dealloc {
+    NSLog(@"PianoViewController dealloc started");
+    
+    [self.audioEngine stop];
+    self.audioEngine = nil;
+    
+    NSLog(@"PianoViewController dealloc completed");
+}
+
 @end

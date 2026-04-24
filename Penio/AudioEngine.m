@@ -1,5 +1,13 @@
 #import "AudioEngine.h"
 #import <AVFoundation/AVFoundation.h>
+#import <libkern/OSAtomic.h>
+
+@interface AudioEngine ()
+
+@property (nonatomic, assign) BOOL callbackContextSet;
+@property (nonatomic, assign) volatile int32_t isValid;
+
+@end
 
 static OSStatus RenderCallback(void *inRefCon,
                                 AudioUnitRenderActionFlags *ioActionFlags,
@@ -8,22 +16,44 @@ static OSStatus RenderCallback(void *inRefCon,
                                 UInt32 inNumberFrames,
                                 AudioBufferList *ioData) {
     
+    if (inRefCon == NULL) {
+        for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
+            memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
+        }
+        return noErr;
+    }
+    
     AudioEngine *engine = (__bridge AudioEngine *)inRefCon;
+    
+    if (!engine || OSAtomicAnd32Orig(0, &engine->_isValid) == 0) {
+        for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
+            memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
+        }
+        return noErr;
+    }
     
     for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
         memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
     }
     
-    if (engine.synthesizer && engine.isRunning) {
-        [engine.synthesizer render:ioData frameCount:inNumberFrames sampleRate:engine.sampleRate];
-    }
-    
-    if (engine.masterVolume != 1.0f) {
-        for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
-            Float32 *samples = (Float32 *)ioData->mBuffers[buffer].mData;
-            for (UInt32 frame = 0; frame < inNumberFrames; frame++) {
-                samples[frame] *= engine.masterVolume;
+    @try {
+        if (engine.synthesizer && engine.isRunning) {
+            [engine.synthesizer render:ioData frameCount:inNumberFrames sampleRate:engine.sampleRate];
+        }
+        
+        if (engine.masterVolume != 1.0f) {
+            for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
+                Float32 *samples = (Float32 *)ioData->mBuffers[buffer].mData;
+                for (UInt32 frame = 0; frame < inNumberFrames; frame++) {
+                    samples[frame] *= engine.masterVolume;
+                }
             }
+        }
+    }
+    @catch (NSException *exception) {
+        NSLog(@"AudioEngine render callback exception: %@", exception);
+        for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
+            memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
         }
     }
     
@@ -40,6 +70,8 @@ static OSStatus RenderCallback(void *inRefCon,
         _isRunning = NO;
         _masterVolume = 0.8f;
         _audioUnit = NULL;
+        _callbackContextSet = NO;
+        _isValid = 1;
         
         [self setupAudioSession];
         [self setupAudioUnit];
@@ -132,19 +164,24 @@ static OSStatus RenderCallback(void *inRefCon,
         NSLog(@"Failed to set stream format: %d", (int)status);
     }
     
-    AURenderCallbackStruct callbackStruct;
-    callbackStruct.inputProc = RenderCallback;
-    callbackStruct.inputProcRefCon = (__bridge void *)self;
-    
-    status = AudioUnitSetProperty(self.audioUnit,
-                                   kAudioUnitProperty_SetRenderCallback,
-                                   kAudioUnitScope_Input,
-                                   0,
-                                   &callbackStruct,
-                                   sizeof(callbackStruct));
-    
-    if (status != noErr) {
-        NSLog(@"Failed to set render callback: %d", (int)status);
+    if (!self.callbackContextSet) {
+        AURenderCallbackStruct callbackStruct;
+        callbackStruct.inputProc = RenderCallback;
+        callbackStruct.inputProcRefCon = (__bridge void *)self;
+        
+        status = AudioUnitSetProperty(self.audioUnit,
+                                       kAudioUnitProperty_SetRenderCallback,
+                                       kAudioUnitScope_Input,
+                                       0,
+                                       &callbackStruct,
+                                       sizeof(callbackStruct));
+        
+        if (status != noErr) {
+            NSLog(@"Failed to set render callback: %d", (int)status);
+        } else {
+            self.callbackContextSet = YES;
+            NSLog(@"AudioEngine: callback context set with __bridge");
+        }
     }
     
     status = AudioUnitInitialize(self.audioUnit);
@@ -170,19 +207,21 @@ static OSStatus RenderCallback(void *inRefCon,
 }
 
 - (void)stop {
-    if (!self.isRunning) {
-        return;
-    }
+    OSAtomicAnd32Barrier(0, &_isValid);
     
     [self allNotesOff];
     
-    OSStatus status = AudioOutputUnitStop(self.audioUnit);
-    if (status == noErr) {
-        self.isRunning = NO;
-        NSLog(@"Audio engine stopped successfully");
-    } else {
-        NSLog(@"Failed to stop audio unit: %d", (int)status);
+    if (self.isRunning && self.audioUnit) {
+        OSStatus status = AudioOutputUnitStop(self.audioUnit);
+        if (status == noErr) {
+            self.isRunning = NO;
+            NSLog(@"Audio engine stopped successfully");
+        } else {
+            NSLog(@"Failed to stop audio unit: %d", (int)status);
+        }
     }
+    
+    usleep(1000);
 }
 
 - (void)noteOn:(NSInteger)midiNote velocity:(NSInteger)velocity {
@@ -204,6 +243,10 @@ static OSStatus RenderCallback(void *inRefCon,
 }
 
 - (void)dealloc {
+    NSLog(@"AudioEngine dealloc started");
+    
+    OSAtomicAnd32Barrier(0, &_isValid);
+    
     [self stop];
     
     if (self.audioUnit) {
@@ -211,6 +254,8 @@ static OSStatus RenderCallback(void *inRefCon,
         AudioComponentInstanceDispose(self.audioUnit);
         self.audioUnit = NULL;
     }
+    
+    NSLog(@"AudioEngine dealloc completed");
 }
 
 @end
