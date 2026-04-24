@@ -1,13 +1,17 @@
 #import "AudioEngine.h"
 #import <AVFoundation/AVFoundation.h>
 #import <libkern/OSAtomic.h>
+#import <objc/runtime.h>
 
 @interface AudioEngine ()
 
 @property (nonatomic, assign) BOOL callbackContextSet;
 @property (nonatomic, assign) volatile int32_t isValid;
+@property (nonatomic, assign) volatile int32_t isRunningInternal;
 
 @end
+
+static void *kAudioEngineSelfReferenceKey = &kAudioEngineSelfReferenceKey;
 
 static OSStatus RenderCallback(void *inRefCon,
                                 AudioUnitRenderActionFlags *ioActionFlags,
@@ -16,44 +20,48 @@ static OSStatus RenderCallback(void *inRefCon,
                                 UInt32 inNumberFrames,
                                 AudioBufferList *ioData) {
     
-    if (inRefCon == NULL) {
-        for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
-            memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
-        }
-        return noErr;
-    }
-    
-    AudioEngine *engine = (__bridge AudioEngine *)inRefCon;
-    
-    if (!engine || OSAtomicAnd32Orig(0, &engine->_isValid) == 0) {
-        for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
-            memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
-        }
-        return noErr;
-    }
-    
     for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
         memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
     }
     
-    @try {
-        if (engine.synthesizer && engine.isRunning) {
-            [engine.synthesizer render:ioData frameCount:inNumberFrames sampleRate:engine.sampleRate];
-        }
-        
-        if (engine.masterVolume != 1.0f) {
-            for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
-                Float32 *samples = (Float32 *)ioData->mBuffers[buffer].mData;
-                for (UInt32 frame = 0; frame < inNumberFrames; frame++) {
-                    samples[frame] *= engine.masterVolume;
+    if (inRefCon == NULL) {
+        return noErr;
+    }
+    
+    @autoreleasepool {
+        @try {
+            AudioEngine *strongEngine = objc_getAssociatedObject((__bridge id)inRefCon, kAudioEngineSelfReferenceKey);
+            
+            if (!strongEngine) {
+                return noErr;
+            }
+            
+            if (OSAtomicAnd32Orig(0, &strongEngine->_isValid) == 0) {
+                return noErr;
+            }
+            
+            if (OSAtomicAnd32Orig(0, &strongEngine->_isRunningInternal) == 0) {
+                return noErr;
+            }
+            
+            if (strongEngine.synthesizer && strongEngine.isRunning) {
+                [strongEngine.synthesizer render:ioData frameCount:inNumberFrames sampleRate:strongEngine.sampleRate];
+            }
+            
+            if (strongEngine.masterVolume != 1.0f) {
+                for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
+                    Float32 *samples = (Float32 *)ioData->mBuffers[buffer].mData;
+                    for (UInt32 frame = 0; frame < inNumberFrames; frame++) {
+                        samples[frame] *= strongEngine.masterVolume;
+                    }
                 }
             }
         }
-    }
-    @catch (NSException *exception) {
-        NSLog(@"AudioEngine render callback exception: %@", exception);
-        for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
-            memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
+        @catch (NSException *exception) {
+            NSLog(@"AudioEngine render callback exception: %@", exception);
+            for (UInt32 buffer = 0; buffer < ioData->mNumberBuffers; buffer++) {
+                memset(ioData->mBuffers[buffer].mData, 0, ioData->mBuffers[buffer].mDataByteSize);
+            }
         }
     }
     
@@ -71,7 +79,8 @@ static OSStatus RenderCallback(void *inRefCon,
         _masterVolume = 0.8f;
         _audioUnit = NULL;
         _callbackContextSet = NO;
-        _isValid = 1;
+        _isValid = 0;
+        _isRunningInternal = 0;
         
         [self setupAudioSession];
         [self setupAudioUnit];
@@ -195,12 +204,25 @@ static OSStatus RenderCallback(void *inRefCon,
         return YES;
     }
     
+    OSAtomicOr32Barrier(1, &_isValid);
+    OSAtomicOr32Barrier(1, &_isRunningInternal);
+    
+    objc_setAssociatedObject(self, kAudioEngineSelfReferenceKey, self, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    
+    NSLog(@"AudioEngine: self-reference added (retain count increased)");
+    
     OSStatus status = AudioOutputUnitStart(self.audioUnit);
     if (status == noErr) {
         self.isRunning = YES;
         NSLog(@"Audio engine started successfully");
         return YES;
     } else {
+        OSAtomicAnd32Barrier(0, &_isValid);
+        OSAtomicAnd32Barrier(0, &_isRunningInternal);
+        
+        objc_setAssociatedObject(self, kAudioEngineSelfReferenceKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        
+        NSLog(@"AudioEngine: self-reference removed (start failed)");
         NSLog(@"Failed to start audio unit: %d", (int)status);
         return NO;
     }
@@ -208,6 +230,7 @@ static OSStatus RenderCallback(void *inRefCon,
 
 - (void)stop {
     OSAtomicAnd32Barrier(0, &_isValid);
+    OSAtomicAnd32Barrier(0, &_isRunningInternal);
     
     [self allNotesOff];
     
@@ -221,7 +244,11 @@ static OSStatus RenderCallback(void *inRefCon,
         }
     }
     
-    usleep(1000);
+    usleep(20000);
+    
+    objc_setAssociatedObject(self, kAudioEngineSelfReferenceKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    
+    NSLog(@"AudioEngine: self-reference removed");
 }
 
 - (void)noteOn:(NSInteger)midiNote velocity:(NSInteger)velocity {
@@ -246,6 +273,7 @@ static OSStatus RenderCallback(void *inRefCon,
     NSLog(@"AudioEngine dealloc started");
     
     OSAtomicAnd32Barrier(0, &_isValid);
+    OSAtomicAnd32Barrier(0, &_isRunningInternal);
     
     [self stop];
     
